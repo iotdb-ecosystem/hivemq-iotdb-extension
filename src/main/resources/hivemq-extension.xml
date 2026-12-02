@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<hivemq-extension>
+    <id>hivemq-iotdb-extension</id>
+    <version>0.1.0</version>
+    <name>HiveMQ IoTDB Storage Extension</name>
+    <author>iotdbeco</author>
+    <priority>1000</priority>
+</hivemq-extension>
