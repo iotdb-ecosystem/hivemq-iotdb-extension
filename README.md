@@ -2,22 +2,23 @@
 
 English | [中文](README_ZH.md)
 
-A HiveMQ 4 extension that stores inbound MQTT publishes in IoTDB through the REST v2 API (`/rest/v2/nonQuery`, `/rest/v2/insertRecords`).
+Stores inbound MQTT publishes through the REST API endpoint selected by the data model.
 
 [![CI](https://github.com/iotdb-ecosystem/hivemq-iotdb-extension/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/iotdb-ecosystem/hivemq-iotdb-extension/actions/workflows/ci.yml)
 
 ## What it does
 
 - Intercepts every `onPublish`, stores the topic and the Base64-encoded original payload as two `TEXT` measurements and queues the record in a bounded queue.
-- Batches up to `batchSize` records or `batchFlushIntervalMillis` worth of records and posts them to `/rest/v2/insertRecords`.
-- Creates the configured database and both measurements through `/rest/v2/nonQuery` at startup; a failed schema initialization stops the extension from starting.
+- In Tree mode, batches up to `batchSize` records or `batchFlushIntervalMillis` worth of records and posts them to `/rest/v2/insertRecords`.
+- In Table mode, stores the topic as a tag and the Base64 payload as a field using escaped SQL through `/rest/table/v1/nonQuery`.
+- Creates the configured database and schema at startup; a failed schema initialization stops the extension from starting.
 - Drains the queue during extension shutdown; a publish that cannot be enqueued within `queueOfferTimeoutMillis` is dropped and never stored.
 
 ## Compatibility
 
-| IoTDB version | Data model | Protocol | JDK |
+| Server version | Data model | Protocol | JDK |
 |---|---|---|---|
-| 2.x | Tree | HTTP REST v2 (`/rest/v2/nonQuery`, `/rest/v2/insertRecords`) | Java 11 or newer |
+| 2.x | Tree and Table | HTTP REST v2 for Tree; Table REST v1 for Table | Java 11 or newer |
 
 - HiveMQ extension SDK 4.4.0 (`provided`), Apache HttpClient 4.5, fastjson and dom4j for `iotdb.xml`.
 - The device path must be below the database path; the extension refuses to start otherwise.
@@ -40,7 +41,7 @@ The build produces the extension bundle `target/hivemq-iotdb-extension-0.1.0-bun
 mvn -B -ntp verify
 ```
 
-Three unit tests run the writer against a local HTTP test server: schema initialization, authenticated batched writes with binary payload preservation, monotonic timestamps and rejection of invalid paths. No broker and no IoTDB instance are needed, and this is exactly the command CI runs.
+Five unit tests run the writer against a local HTTP test server: schema initialization, authenticated writes with binary payload preservation, monotonic timestamps, SQL escaping and rejection of invalid identifiers. No broker or backend instance is needed, and this is exactly the command CI runs.
 
 ## Configuration
 
@@ -53,6 +54,8 @@ Three unit tests run the writer against a local HTTP test server: schema initial
 | `timestampPrecision` | `ms` | Must match the server setting: `ms`, `us` or `ns` |
 | `topicMeasurement` | `mqtt_topic` | Measurement holding the topic |
 | `payloadMeasurement` | `payload_base64` | Measurement holding the Base64 payload |
+| `model` | `tree` | Selects `tree` or `table` storage |
+| `table` | `mqtt_messages` | Target table when `model` is `table` |
 | `batchSize` | `100` | Records per `insertRecords` request |
 | `batchFlushIntervalMillis` | `10` | Maximum batching delay |
 | `queueCapacity` | `10000` | Bounded queue capacity |
@@ -66,11 +69,17 @@ Three unit tests run the writer against a local HTTP test server: schema initial
     <password>change-me</password>
     <database>root.hivemq</database>
     <device>root.hivemq.mqtt_client</device>
+    <model>tree</model>
+    <table>mqtt_messages</table>
     <timestampPrecision>ms</timestampPrecision>
     <batchSize>100</batchSize>
     <batchFlushIntervalMillis>10</batchFlushIntervalMillis>
 </iotdb>
 ```
+
+For Table mode, set `<model>table</model>`, use a simple database name such as
+`telemetry`, and set `<table>` to the destination table. The `device` setting
+is only used in Tree mode.
 
 ## Usage
 

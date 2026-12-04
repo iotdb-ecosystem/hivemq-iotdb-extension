@@ -44,23 +44,27 @@ class IotdbTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         httpExecutor = Executors.newCachedThreadPool();
         server.setExecutor(httpExecutor);
-        server.createContext("/rest/v2/", exchange -> {
-            byte[] requestBody = exchange.getRequestBody().readAllBytes();
-            String path = exchange.getRequestURI().getPath();
-            requests.add(new CapturedRequest(path,
-                    exchange.getRequestHeaders().getFirst("Authorization"),
-                    new String(requestBody, StandardCharsets.UTF_8)));
-            if (path.endsWith("/insertRecords")) {
-                insertRecordsLatch.countDown();
-            }
-            byte[] responseBody = ("{\"code\":" + responseCode.get() + ",\"message\":\"test\"}")
-                    .getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, responseBody.length);
-            exchange.getResponseBody().write(responseBody);
-            exchange.close();
-        });
+        server.createContext("/rest/v2/", this::captureRequest);
+        server.createContext("/rest/table/v1/", this::captureRequest);
         server.start();
+    }
+
+    private void captureRequest(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+        byte[] requestBody = exchange.getRequestBody().readAllBytes();
+        String path = exchange.getRequestURI().getPath();
+        String body = new String(requestBody, StandardCharsets.UTF_8);
+        requests.add(new CapturedRequest(path,
+                exchange.getRequestHeaders().getFirst("Authorization"), body));
+        String sql = JSONObject.parseObject(body).getString("sql");
+        if (path.endsWith("/insertRecords") || (sql != null && sql.startsWith("INSERT INTO"))) {
+            insertRecordsLatch.countDown();
+        }
+        byte[] responseBody = ("{\"code\":" + responseCode.get() + ",\"message\":\"test\"}")
+                .getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(200, responseBody.length);
+        exchange.getResponseBody().write(responseBody);
+        exchange.close();
     }
 
     @AfterEach
@@ -119,6 +123,38 @@ class IotdbTest {
     }
 
     @Test
+    void createsTableSchemaAndWritesEscapedSqlRows() throws Exception {
+        Iotdb iotdb = new Iotdb(writeConfig("root.hivemq", 2, "ms", "table", "mqtt_events").toFile());
+        assertTrue(iotdb.connect());
+        byte[] payload = "温度".getBytes(StandardCharsets.UTF_8);
+
+        assertTrue(iotdb.saveData("factory/o'brien\\line", payload));
+        assertTrue(iotdb.saveData("factory/second", payload));
+        assertTrue(insertRecordsLatch.await(3, TimeUnit.SECONDS));
+        iotdb.close();
+
+        assertEquals(4, requests.size());
+        assertEquals("/rest/table/v1/nonQuery", requests.get(0).path);
+        JSONObject createDatabase = JSONObject.parseObject(requests.get(0).body);
+        assertEquals("CREATE DATABASE IF NOT EXISTS hivemq", createDatabase.getString("sql"));
+        assertEquals("", createDatabase.getString("database"));
+        JSONObject createTable = JSONObject.parseObject(requests.get(1).body);
+        assertEquals("hivemq", createTable.getString("database"));
+        assertEquals(
+                "CREATE TABLE IF NOT EXISTS mqtt_events (mqtt_topic STRING TAG, payload_base64 STRING FIELD)",
+                createTable.getString("sql"));
+        assertEquals("Basic " + Base64.getEncoder().encodeToString("root:root".getBytes(StandardCharsets.UTF_8)),
+                requests.get(2).authorization);
+        JSONObject insert = JSONObject.parseObject(requests.get(2).body);
+        assertEquals("hivemq", insert.getString("database"));
+        assertTrue(insert.getString("sql")
+                .contains("INSERT INTO mqtt_events (time, mqtt_topic, payload_base64) VALUES ("));
+        assertTrue(insert.getString("sql").contains("factory/o\\'brien\\\\line"));
+        assertTrue(insert.getString("sql").contains("'" + Base64.getEncoder().encodeToString(payload) + "')"));
+        assertEquals("/rest/table/v1/nonQuery", requests.get(3).path);
+    }
+
+    @Test
     void reportsSchemaCreationFailure() throws Exception {
         responseCode.set(500);
         Iotdb iotdb = new Iotdb(writeConfig("root.hivemq", 1, "ms").toFile());
@@ -137,12 +173,28 @@ class IotdbTest {
         assertTrue(requests.isEmpty());
     }
 
+    @Test
+    void rejectsInvalidTableIdentifiersBeforeMakingRequests() throws Exception {
+        Path badDatabase = writeConfig("events; DROP DATABASE other", 1, "ms", "table", "mqtt_events");
+        assertThrows(IllegalArgumentException.class, () -> new Iotdb(badDatabase.toFile()));
+        Path badTable = writeConfig("events", 1, "ms", "table", "events; DROP TABLE other");
+        assertThrows(IllegalArgumentException.class, () -> new Iotdb(badTable.toFile()));
+        assertTrue(requests.isEmpty());
+    }
+
     private Path writeConfig(String database, int batchSize, String precision) throws IOException {
+        return writeConfig(database, batchSize, precision, "tree", "mqtt_messages");
+    }
+
+    private Path writeConfig(String database, int batchSize, String precision, String model, String table)
+            throws IOException {
         String xml = "<iotdb>"
                 + "<url>http://127.0.0.1:" + server.getAddress().getPort() + "/</url>"
                 + "<username>root</username><password>root</password>"
+                + "<model>" + model + "</model>"
                 + "<database>" + database + "</database>"
                 + "<device>root.hivemq.mqtt_client</device>"
+                + "<table>" + table + "</table>"
                 + "<batchSize>" + batchSize + "</batchSize>"
                 + "<batchFlushIntervalMillis>50</batchFlushIntervalMillis>"
                 + "<queueCapacity>20</queueCapacity>"

@@ -58,8 +58,10 @@ public class Iotdb implements Closeable {
     private final String baseUrl;
     private final String username;
     private final String password;
+    private final String model;
     private final String databasePath;
     private final String devicePath;
+    private final String tableName;
     private final String topicMeasurement;
     private final String payloadMeasurement;
     private final long timestampUnitMultiplier;
@@ -89,8 +91,15 @@ public class Iotdb implements Closeable {
         this.baseUrl = trimTrailingSlash(requiredText(root, "url"));
         this.username = valueOrDefault(root.elementTextTrim("username"), "root");
         this.password = valueOrDefault(root.elementTextTrim("password"), "root");
-        this.databasePath = valueOrDefault(root.elementTextTrim("database"), "root.hivemq");
+        this.model = valueOrDefault(root.elementTextTrim("model"), "tree")
+                .toLowerCase(java.util.Locale.ROOT);
+        if (!"tree".equals(model) && !"table".equals(model)) {
+            throw new IllegalArgumentException("model must be tree or table");
+        }
+        String configuredDatabase = valueOrDefault(root.elementTextTrim("database"), "root.hivemq");
+        this.databasePath = "table".equals(model) ? tableDatabaseName(configuredDatabase) : configuredDatabase;
         this.devicePath = valueOrDefault(root.elementTextTrim("device"), this.databasePath + ".mqtt_client");
+        this.tableName = valueOrDefault(root.elementTextTrim("table"), "mqtt_messages");
         this.topicMeasurement = valueOrDefault(root.elementTextTrim("topicMeasurement"), "mqtt_topic");
         this.payloadMeasurement = valueOrDefault(root.elementTextTrim("payloadMeasurement"), "payload_base64");
         this.timestampUnitMultiplier = timestampUnitMultiplier(root.elementTextTrim("timestampPrecision"));
@@ -100,10 +109,14 @@ public class Iotdb implements Closeable {
         this.queueOfferTimeoutMillis = positiveInt(root, "queueOfferTimeoutMillis", 100);
         this.requestTimeoutMillis = positiveInt(root, "requestTimeoutMillis", 5000);
 
-        validatePath("database", databasePath);
-        validatePath("device", devicePath);
-        if (!devicePath.startsWith(databasePath + ".")) {
-            throw new IllegalArgumentException("device must be below the configured database path");
+        if ("tree".equals(model)) {
+            validatePath("database", databasePath);
+            validatePath("device", devicePath);
+            if (!devicePath.startsWith(databasePath + ".")) {
+                throw new IllegalArgumentException("device must be below the configured database path");
+            }
+        } else {
+            validateMeasurement("table", tableName);
         }
         validateMeasurement("topicMeasurement", topicMeasurement);
         validateMeasurement("payloadMeasurement", payloadMeasurement);
@@ -130,7 +143,16 @@ public class Iotdb implements Closeable {
             if (worker != null) {
                 return true;
             }
-            if (!ensureSchema("CREATE DATABASE " + databasePath, 501,
+            if ("table".equals(model)) {
+                if (!post("nonQuery", tableSqlBody(
+                        "CREATE DATABASE IF NOT EXISTS " + databasePath, ""))
+                        || !post("nonQuery", tableSqlBody(
+                        "CREATE TABLE IF NOT EXISTS " + tableName + " ("
+                                + topicMeasurement + " STRING TAG, "
+                                + payloadMeasurement + " STRING FIELD)", databasePath))) {
+                    return false;
+                }
+            } else if (!ensureSchema("CREATE DATABASE " + databasePath, 501,
                     "SHOW DATABASES " + databasePath, "Database", databasePath)
                     || !ensureTimeseries(topicMeasurement) || !ensureTimeseries(payloadMeasurement)) {
                 return false;
@@ -234,7 +256,10 @@ public class Iotdb implements Closeable {
 
     private void writeBatchWithRetry(List<Record> batch) {
         for (int attempt = 1; attempt <= 3 && !forceStop.get(); attempt++) {
-            if (post("insertRecords", makeBatchBody(batch))) {
+            boolean written = "table".equals(model)
+                    ? writeTableBatch(batch)
+                    : post("insertRecords", makeBatchBody(batch));
+            if (written) {
                 return;
             }
             if (attempt < 3) {
@@ -273,6 +298,29 @@ public class Iotdb implements Closeable {
         return body;
     }
 
+    private boolean writeTableBatch(List<Record> batch) {
+        for (Record record : batch) {
+            String sql = "INSERT INTO " + tableName + " (time, " + topicMeasurement + ", "
+                    + payloadMeasurement + ") VALUES (" + record.timestamp + ", '"
+                    + sqlString(record.topic) + "', '" + record.payloadBase64 + "')";
+            if (!post("nonQuery", tableSqlBody(sql, databasePath))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Map<String, Object> tableSqlBody(String sql, String database) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("sql", sql);
+        body.put("database", database);
+        return body;
+    }
+
+    private static String sqlString(String value) {
+        return value.replace("\\", "\\\\").replace("'", "\\'");
+    }
+
     private boolean post(String endpoint, Map<String, Object> body) {
         try {
             JSONObject result = request(endpoint, body);
@@ -285,7 +333,8 @@ public class Iotdb implements Closeable {
     }
 
     private JSONObject request(String endpoint, Map<String, Object> body) throws IOException {
-        HttpPost request = new HttpPost(baseUrl + "/rest/v2/" + endpoint);
+        String prefix = "table".equals(model) ? "/rest/table/v1/" : "/rest/v2/";
+        HttpPost request = new HttpPost(baseUrl + prefix + endpoint);
         request.setHeader("Content-Type", "application/json; charset=UTF-8");
         request.setHeader("Accept", "application/json");
         String credentials = username + ":" + password;
@@ -391,6 +440,17 @@ public class Iotdb implements Closeable {
         if (!PATH_PATTERN.matcher(path).matches()) {
             throw new IllegalArgumentException(name + " must be a plain IoTDB root path (for example root.hivemq)");
         }
+    }
+
+    private static String tableDatabaseName(String database) {
+        String value = database.trim();
+        if (value.startsWith("root.")) {
+            value = value.substring("root.".length());
+        }
+        if (!MEASUREMENT_PATTERN.matcher(value).matches()) {
+            throw new IllegalArgumentException("table database must be a simple identifier");
+        }
+        return value;
     }
 
     private static void validateMeasurement(String name, String measurement) {

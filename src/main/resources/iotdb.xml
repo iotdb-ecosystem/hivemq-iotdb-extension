@@ -5,9 +5,11 @@
     <url>http://127.0.0.1:18080</url>
     <username>root</username>
     <password>root</password>
+    <model>tree</model>
     <!-- Tree model paths. The device must be below database. -->
     <database>root.hivemq</database>
     <device>root.hivemq.mqtt_client</device>
+    <table>mqtt_messages</table>
     <!-- Must match IoTDB's timestamp_precision (ms, us, or ns). -->
     <timestampPrecision>ms</timestampPrecision>
     <topicMeasurement>mqtt_topic</topicMeasurement>
